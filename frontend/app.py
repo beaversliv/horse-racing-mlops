@@ -14,7 +14,7 @@ from src.config import BASE_NUMERIC_FEATURES
 
 API_URL = os.getenv(
     "API_URL",
-    "http://localhost:8000"
+    "https://horse-racing-mlops.onrender.com"
 ).rstrip("/")
 
 ID_COLUMNS = [

@@ -1,153 +1,129 @@
-# Horse Racing Win-Probability Modelling
+# Horse Racing Win-Probability Modelling & MLOps
 
-## Project overview
+A deployed probabilistic inference system for time-dependent tabular race data. The system combines offline model training, historical feature aggregation and a REST inference service with an independently deployed web client.
 
-This project develops machine-learning models to estimate the probability that each horse will win a race. The data are time-ordered and tabular: each row represents one runner in one race, and multiple rows belonging to the same race form a group of mutually competing outcomes.
+**[Live application](https://horse-racing-mlops-kpqkhptts6drj4shxzwp9a.streamlit.app/)** · [OpenAPI documentation](https://horse-racing-mlops.onrender.com/docs)
 
-The main aims were to:
+## Application contract
 
-1. establish interpretable and non-linear modelling baselines;
-2. measure the predictive value of historical horse, jockey and trainer performance;
-3. compare model probabilities with market-implied probabilities; and
-4. investigate whether residual learning could capture signals not already reflected in the betting market.
+The application estimates the probability of each horse winning a race, conditional on supplied pre-race information and persisted historical statistics. It accepts one or more complete races in a CSV file, with one row per runner. It does not retrieve live race cards or odds.
 
-## Prediction target and evaluation
+### Input schema
 
-The target is `win_flag`:
+All 14 columns below are required. Identifiers are strings and must not be missing. Numeric fields must be numeric or blank where missing values are supported by the fitted imputer. Use consistent units and decimal odds matching the training dataset.
 
-- `1` if the runner won the race;
-- `0` otherwise.
+| Column | Type | Semantics |
+|---|---|---|
+| `race_id` | string | Race grouping key |
+| `horse_id` | string | Horse identifier within a race |
+| `jockey_id` | string | Historical jockey lookup key |
+| `trainer_id` | string | Historical trainer lookup key |
+| `added_money` | float | Added prize money, in training-data currency units |
+| `age` | numeric | Horse age in years |
+| `distance_yards` | numeric | Race distance in yards |
+| `num_places` | integer | Number of paying places |
+| `num_runners` | integer | Number of runners in the race |
+| `overweight` | numeric | Weight above assigned weight, using training-data units |
+| `place_odds` | float | Decimal place odds |
+| `stall` | integer | Starting stall number |
+| `weight_pounds` | numeric | Carried weight in pounds |
+| `win_odds` | float | Decimal win odds |
 
-Models output a win probability for every runner. Performance is evaluated using binary log loss:
+The identifiers are not numerical model features. The backend derives six additional features from the jockey and trainer IDs. Neither historical counts nor the outcome label `win_flag` is required in the uploaded file.
 
-```text
-log loss = -mean(y * log(p) + (1 - y) * log(1 - p))
+### Example input
+
+[Download synthetic example CSV](docs/examples/example_race.csv). The following fictional two-runner race illustrates the input contract; identifiers are illustrative and may not match the historical snapshot.
+
+```csv
+race_id,horse_id,jockey_id,trainer_id,added_money,age,distance_yards,num_places,num_runners,overweight,place_odds,stall,weight_pounds,win_odds
+DEMO001,H001,J001,T001,5000,4,1320,1,2,0,1.8,1,126,1.8
+DEMO001,H002,J002,T002,5000,5,1320,1,2,0,2.2,2,128,2.2
 ```
 
-Lower log loss indicates better probability estimates. This metric penalises confident incorrect predictions more heavily than uncertain predictions and therefore assesses both discrimination and probability calibration.
+### Application usage
 
-Because the observations are chronological, the supplied time-based split is used rather than a random train-validation split. This more closely represents the real task of training on past races and predicting future races.
+1. Open the live application and upload a CSV conforming to the schema above.
+2. Include all runners in each race, with at least two runners per race and consistent race-level fields. Use unique horse IDs within each race.
+3. Select **Predict**. The client groups rows by `race_id` and submits one request per race to the backend.
+4. Inspect the prediction table, select a race to visualise its probability distribution, and export the predictions as CSV.
 
-## Features
+### Output schema
 
-### Race and runner features
+| Field | Type | Meaning |
+|---|---|---|
+| `race_id` | string | Input race identifier |
+| `horse_id` | string | Input horse identifier |
+| `win_probability` | float | Normalised estimated probability of winning, between 0 and 1 |
 
-The numeric inputs included:
+Probabilities sum to one within each submitted race (subject to floating-point rounding). For example, a value of 0.2111 represents an estimated 21.11% chance of winning, not a guaranteed outcome. Incomplete race fields distort the normalisation. The application is a modelling demonstration, not evidence of profitable betting performance.
 
-- prize and race information: `added_money`, `distance_yards`, `num_places`, `num_runners`;
-- runner information: `age`, `overweight`, `stall`, `weight_pounds`;
-- market information: `place_odds`, `win_odds`.
+![Prediction interface](docs/images/prediction-demo.png)
 
-Numeric features were standardised for logistic regression. XGBoost does not require feature scaling, but the same cleaned feature set was used to keep comparisons consistent.
+## System architecture
 
-### Historical performance features
 
-The current race's `win_flag` must not be supplied directly to a model because the result is unknown before the race. However, outcomes from earlier races can be used to describe past performance.
-
-For each runner, jockey and trainer, the following features were constructed:
-
-- number of previous races;
-- number of previous wins;
-- historical win rate.
-
-For an entity \(e\) before race \(t\):
-
-```text
-previous win rate(e, t) = previous wins(e, t) / previous races(e, t)
+```mermaid
+flowchart TD
+    subgraph Offline[Offline training]
+        A[Historical race CSV] --> B[Shared cleaning and preprocessing]
+        B --> C[Chronological historical features]
+        C --> D[Training and validation]
+        D --> E[(Joblib model)]
+        B --> F[Historical statistics snapshot]
+        F --> G[(Parquet feature store)]
+    end
+    subgraph Online[Online inference]
+        H[Raw CSV upload] --> I[Streamlit Cloud]
+        I -->|POST /predict per race| J[FastAPI on Render]
+        J --> K[Inference preprocessing]
+        G --> K
+        K --> L[Model prediction]
+        E --> L
+        L --> M[Race-level normalisation]
+        M -->|JSON response| I
+        I --> N[Table, chart and CSV export]
+    end
+    subgraph CI[Continuous integration]
+        O[GitHub push or pull request] --> P[Pytest]
+        P --> Q[Docker build]
+    end
 ```
 
-The implementation sorts rows chronologically and subtracts the current `win_flag` from the cumulative win count, preventing the current row's result from being included in its own features. Adding these historical outcome features reduced validation log loss by approximately **0.02**.
+## Data and model architecture
 
-## Models
+### Offline training
 
-### Logistic regression
+Historical labelled race records are cleaned and ordered chronologically. Outcome-derived features must exclude the entire race being predicted. A chronological train-validation split is used instead of random sampling. The fitted model pipeline is serialised with Joblib; historical entity counts are persisted separately as Parquet artefacts.
 
-Logistic regression was used as an interpretable baseline. It estimates a linear relationship between the input features and the log-odds of winning.
+### Training-serving feature contract
 
-### XGBoost
-
-XGBoost was used to capture non-linear relationships and interactions among race characteristics, historical performance and market odds. It produced the strongest individual machine-learning result.
-
-### XGBoost ensemble
-
-Multiple XGBoost predictions were averaged to test whether ensembling improved generalisation. In this experiment, the ensemble did not outperform the best individual XGBoost model, possibly because the component models were too similar for averaging to provide useful variance reduction.
-
-## Market benchmark
-
-Decimal win odds were converted to implied probabilities. When required, raw implied probabilities can be normalised within each race to remove the bookmaker overround:
+The model receives an ordered vector of 16 numerical features: the ten numerical input columns in the application schema followed by:
 
 ```text
-raw market probability = 1 / decimal odds
-
-normalised market probability_i =
-    raw market probability_i / sum(raw market probabilities in the race)
+jockey_prev_races, jockey_prev_wins, jockey_win_rate,
+trainer_prev_races, trainer_prev_wins, trainer_win_rate
 ```
 
-The market probability provides a strong benchmark because the odds aggregate substantial public and bookmaker information.
+Shared feature configuration and preprocessing transformations reduce training-serving skew. During training, historical counts are calculated from preceding observations; during serving, counts are retrieved from a fixed historical snapshot. Counts represent runner starts, not necessarily distinct races. Win rates are derived as wins divided by starts; unseen entities use zero counts and the stored global win-rate prior. The snapshot must precede the races being predicted; the service does not enforce a point-in-time cutoff for arbitrary uploads.
 
-## Residual learning
+### Artefact lifecycle
 
-The direct models came close to, but did not improve upon, the market benchmark. A residual-learning experiment was therefore used to treat the market prediction as the starting point rather than replacing it.
+| Artefact | Responsibility |
+|---|---|
+| `models/model.joblib` | Fitted scikit-learn inference pipeline, including preprocessing fitted during training |
+| `data/features/jockey.parquet` | Jockey lookup keys and historical counts |
+| `data/features/trainer.parquet` | Trainer lookup keys and historical counts |
+| `data/features/metadata.parquet` | Global win-rate prior |
 
-Conceptually, the correction is:
+Model and feature artefacts are loaded at backend startup and reused across requests. They are deployed with the backend image; refreshing historical statistics requires regenerating the snapshot and redeploying or explicitly updating the service. There is no live database or automated feature refresh.
+
+### Inference execution
+
+FastAPI validates the request with Pydantic and converts runner records into a DataFrame. The inference module constructs the ordered feature matrix, invokes the fitted pipeline's `predict_proba`, and normalises positive-class probabilities within each race:
 
 ```text
-final probability = market probability + alpha * predicted residual
+p_i = q_i / sum(q_j for j in the same race)
 ```
 
-where XGBoost learns a systematic residual signal from the non-market and historical features, and `alpha` controls how much of the learned correction is added to the market probability. The adjusted predictions must be clipped to a valid probability range and, where appropriate, renormalised within each race.
-
-This experiment tests whether horse, jockey, trainer and race information contains incremental predictive value not already captured by market odds. It should not be interpreted as beating the market unless the corrected probabilities achieve a log loss below the market benchmark on unseen, chronologically later races.
-
-## Results
-
-| Method | Validation log loss |
-| --- | ---: |
-| Market-implied probability | **0.2868** |
-| XGBoost | 0.2871-0.2878* |
-| XGBoost ensemble | 0.2883 |
-| Logistic regression | 0.2930 |
-
-\*Two recorded XGBoost runs produced 0.2871 and 0.2878. The exact configuration and random seed should be recorded alongside each result before selecting the final reported score.
-
-The market-implied probability achieved the lowest log loss. The best recorded XGBoost result of 0.2871 was close to the benchmark, while the ensemble slightly worsened performance. These results illustrate both the strength of the betting market and the importance of calibration when predicting probabilities.
-
-## Key findings
-
-- Historical performance features provided meaningful predictive value, reducing log loss by about 0.02.
-- XGBoost outperformed logistic regression, indicating that non-linear effects and feature interactions were useful.
-- Market odds remained the strongest standalone predictor in the recorded experiments.
-- Averaging similar XGBoost models did not automatically improve probability quality.
-- Residual learning offered a principled way to test for incremental signal relative to the market.
-
-## Limitations and improvements
-
-### Preventing temporal leakage
-
-All outcome-derived features must use information available strictly before the race being predicted. Two implementation details require particular care:
-
-1. A fallback global win rate calculated from the complete dataframe would include future outcomes. It should instead be estimated from the training period or calculated as a shifted expanding prior.
-2. If one trainer has multiple runners in the same race, row-wise cumulative calculations could allow a later row to use the result of another runner from that race. Historical statistics should therefore be updated between races, not between rows within the same race.
-
-### Probability calibration
-
-Calibration plots, calibration error and post-hoc methods such as isotonic regression could complement log loss and help diagnose whether a model is systematically overconfident or underconfident.
-
-### Race-level probability constraints
-
-Since each race has one winner, runner probabilities should form a coherent race-level distribution and sum to one. Future work could compare independent binary models with grouped alternatives such as softmax or ranking-based models.
-
-### Reproducibility and engineering
-
-Further development should separate feature generation, training and evaluation into tested modules; define configuration files for feature sets and model parameters; fix random seeds; log every experiment; and add unit tests that explicitly check for temporal leakage.
-
-## Technology
-
-- Python
-- pandas and NumPy
-- scikit-learn
-- XGBoost
-
-## Summary
-
-This project demonstrates an end-to-end approach to probabilistic modelling on time-dependent tabular data. It combines chronological validation, historical feature engineering, interpretable and tree-based models, market benchmarking, ensembling and residual correction. Although the market remained marginally stronger, the experiments quantified the contribution of historical information and identified clear directions for improving model calibration, validation and production readiness.
+Here `q_i` is the independent binary classifier probability. Normalisation enforces the single-winner constraint but does not establish calibration. The deployed scikit-learn pipeline is distinct from the exploratory XGBoost models in the benchmark below.
