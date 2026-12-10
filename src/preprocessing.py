@@ -1,33 +1,8 @@
 import numpy as np
 import pandas as pd
 from pathlib import Path
-
-
-TARGET = "win_flag"
-
-VAL_CUTOFF_DATE = pd.Timestamp("2023-08-01")
-
-BASE_NUMERIC_FEATURES = [
-    "added_money",
-    "age",
-    "distance_yards",
-    "num_places",
-    "num_runners",
-    "overweight",
-    "place_odds",
-    "stall",
-    "weight_pounds",
-    "win_odds",
-]
-
-HISTORICAL_FEATURES = [
-    "jockey_prev_races",
-    "jockey_prev_wins",
-    "jockey_win_rate",
-    "trainer_prev_races",
-    "trainer_prev_wins",
-    "trainer_win_rate",
-]
+from src.config import BASE_NUMERIC_FEATURES, HISTORICAL_FEATURES, TARGET
+from src.feature_store import build_feature_store, save_feature_store
 
 def load_data(path):
     df = pd.read_csv(path)
@@ -126,6 +101,39 @@ def prepare_training_data(df, with_hist=True):
     val_result = val_df[["race_id", "win_odds"]].copy()
 
     return X_train, y_train, X_val, y_val, val_result
+def prepare_inference_data(df, feature_store,with_hist=True):
+    df = df.copy()
+
+    if with_hist:
+        entities = {
+            "jockey_id": "jockey",
+            "trainer_id": "trainer"
+        }
+
+        global_win_rate = feature_store["global_win_rate"]
+        for id_col, prefix in entities.items():
+            df = df.merge(
+                feature_store[prefix],
+                on=id_col,
+                how="left",
+                validate="many_to_one"
+            )
+
+            # Handle unseen jockeys or trainers
+            df[f"{prefix}_prev_races"] = (
+                df[f"{prefix}_prev_races"].fillna(0)
+            )
+
+            df[f"{prefix}_prev_wins"] = (
+                df[f"{prefix}_prev_wins"].fillna(0)
+            )
+            df[f"{prefix}_win_rate"] = (df[f"{prefix}_prev_wins"] / df[f"{prefix}_prev_races"].replace(0, np.nan)).fillna(global_win_rate)
+
+    features = construct_features(with_hist)
+
+    X_inference = df[features].copy()
+
+    return X_inference
 
 def save_processed_data(
     X_train,
@@ -179,6 +187,12 @@ def main():
     )
 
     print("Preprocessing complete.")
+    feature_store = build_feature_store(df)
+
+    save_feature_store(
+        feature_store,
+        "data/features"
+    )
 
 
 if __name__ == "__main__":

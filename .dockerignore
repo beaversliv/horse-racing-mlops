@@ -4,9 +4,12 @@ __pycache__/
 .pytest_cache/
 .git/
 .github/
-data/
+data/*
+!data/features/
+!data/features/**
 tests/
 scripts/
+frontend/
 *.pyc
 .DS_Store
 .env

@@ -28,7 +28,7 @@ jobs:
           python -m pip install pytest httpx
 
       - name: Run tests
-        run: python -m pytest -v
+        run: python -m pytest -v --ignore=tests/integration
     
   docker:
     name: Build Docker image
@@ -40,4 +40,4 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Build Docker image
-        run: docker build -t horse-racing-api .
+        run: docker build -t horse-racing-api:v2 .

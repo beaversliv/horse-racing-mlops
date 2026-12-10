@@ -11,6 +11,8 @@ __pycache__/
 # Data
 data/raw/
 data/processed/
+data/predictions/
 
 # Environment variables / secrets
 .env
+.streamlit/screts.toml
